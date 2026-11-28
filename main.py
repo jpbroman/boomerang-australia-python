@@ -8,9 +8,11 @@ from net import run_client, run_server
 
 def main() -> int:
     arguments = sys.argv[1:]
+    legacy = "--legacy" in arguments
+    arguments = [argument for argument in arguments if argument != "--legacy"]
     try:
         if len(arguments) == 1 and trim(arguments[0]):
-            run_client(trim(arguments[0]))
+            run_client(trim(arguments[0]), None, not legacy)
             return 0
         if len(arguments) == 2:
             humans = number(arguments[0])
@@ -29,7 +31,7 @@ def main() -> int:
 
         print(
             "Usage: main.py <network players> <bots>\n"
-            "       main.py <server host>",
+            "       main.py [--legacy] <server host>",
             file=sys.stderr,
         )
         return 1

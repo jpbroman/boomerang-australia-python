@@ -1,8 +1,8 @@
 """Game engine: drafting, scoring, regional bonuses and final ranking."""
 
 import io
-from dataclasses import dataclass, field
-from typing import List, Optional, Protocol, Sequence, Set, TextIO, Tuple
+from dataclasses import dataclass, field, replace
+from typing import List, Optional, Protocol, Sequence, Set, TextIO, Tuple, Union
 
 from deck import (
     ACTIVITIES,
@@ -13,6 +13,7 @@ from deck import (
     PAIR_POINTS,
     REGIONS,
 )
+from protocol import Choice, Prompt
 from rng import Mt19937, shuffle, uniform
 
 CATEGORIES = (
@@ -39,9 +40,12 @@ class Answer:
 
 
 class Exchange(Protocol):
-    """A null answer requests an update; False hands control to a bot."""
+    """A null answer requests an update; False hands control to a bot.
 
-    def send(self, message: str, answer: Optional[Answer]) -> bool:
+    Updates are plain text; questions are structured prompts.
+    """
+
+    def send(self, message: Union[str, Prompt], answer: Optional[Answer]) -> bool:
         ...
 
 
@@ -91,7 +95,81 @@ def show_cards(out: io.StringIO, cards: Sequence[int], start: int = 0) -> None:
         )
 
 
-def contact(player: Player, message: str, answer: Optional[Answer]) -> bool:
+def card_choice(card_id: int) -> Choice:
+    card = DECK[card_id]
+    return Choice(
+        id=card.site,
+        label=card.name,
+        attributes={
+            "Number": str(card.number),
+            "Region": REGIONS[card.region],
+            "Collection": COLLECTIONS[card.collection],
+            "Animal": ANIMALS[card.animal],
+            "Activity": ACTIVITIES[card.activity],
+        },
+    )
+
+
+def draft_prompt(player: Player, is_throw: bool) -> Prompt:
+    return Prompt(
+        title=(
+            "Choose your hidden Throw card."
+            if is_throw
+            else "Choose a card to draft."
+        ),
+        mode="cards",
+        choices=[card_choice(card_id) for card_id in player.hand],
+    )
+
+
+def activity_prompt(options: Sequence[Tuple[int, int]]) -> Prompt:
+    choices = [Choice("0", "Skip")]
+    for index, (activity, points) in enumerate(options):
+        choices.append(
+            Choice(
+                str(index + 1),
+                ACTIVITIES[activity],
+                {"Points": str(points)},
+            )
+        )
+    return Prompt(
+        title=(
+            "Choose one activity to score. "
+            "Each activity can be scored once per game."
+        ),
+        mode="buttons",
+        choices=choices,
+    )
+
+
+def render_prompt(prompt: Prompt) -> str:
+    """Render a structured prompt as the original legacy question text."""
+    output = io.StringIO()
+    output.write(prompt.notice)
+    output.write(f"\n{prompt.title}\n")
+    if prompt.mode == "cards":
+        for choice in prompt.choices:
+            attributes = choice.attributes
+            output.write(
+                f"  [{choice.id}] {choice.label} ({attributes['Number']}), "
+                f"{attributes['Region']} | {attributes['Collection']} | "
+                f"{attributes['Animal']} | {attributes['Activity']}\n"
+            )
+        output.write("Type a card letter or symbol: ")
+    elif prompt.mode == "buttons":
+        for choice in prompt.choices:
+            points = choice.attributes.get("Points")
+            suffix = f", {points} points" if points is not None else ""
+            output.write(f"  {choice.id}) {choice.label}{suffix}\n")
+        output.write("Type a number: ")
+    else:
+        output.write("Type an answer: ")
+    return output.getvalue()
+
+
+def contact(
+    player: Player, message: Union[str, Prompt], answer: Optional[Answer]
+) -> bool:
     if player.exchange is None:
         return False
     connected = player.exchange.send(message, answer)
@@ -115,30 +193,20 @@ def publish(players: List[Player], log: TextIO, message: str) -> None:
 
 
 def draft_card(player: Player, is_throw: bool, random: Mt19937) -> None:
-    prompt = io.StringIO()
-    prompt.write(
-        "\nChoose your hidden Throw card.\n"
-        if is_throw
-        else "\nChoose a card to draft.\n"
-    )
-    show_cards(prompt, player.hand)
-    prompt.write("Type a card letter or symbol: ")
-    text = prompt.getvalue()
-
-    question = text
+    question = draft_prompt(player, is_throw)
     answer = Answer()
     chosen = None
     while contact(player, question, answer):
         reply = trim(answer.value)
         if len(reply) == 1:
             site = reply.upper()
-            for position, card_id in enumerate(player.hand):
-                if DECK[card_id].site == site:
+            for position, option in enumerate(question.choices):
+                if option.id == site:
                     chosen = position
                     break
-            if chosen is not None:
-                break
-        question = f"That card is not in your hand. {text}"
+        if chosen is not None:
+            break
+        question = replace(question, notice="That card is not in your hand. ")
 
     if chosen is None:
         chosen = uniform(random, len(player.hand))
@@ -155,24 +223,14 @@ def score_activity(player: Player, options: List[Tuple[int, int]]) -> int:
             best = index
     choice = best + 1 if options[best][1] > 0 else 0
 
-    prompt = io.StringIO()
-    prompt.write(
-        "\nChoose one activity to score. "
-        "Each activity can be scored once per game.\n  0) Skip\n"
-    )
-    for index, (activity, points) in enumerate(options):
-        prompt.write(f"  {index + 1}) {ACTIVITIES[activity]}, {points} points\n")
-    prompt.write("Type a number: ")
-    text = prompt.getvalue()
-
-    question = text
+    question = activity_prompt(options)
     answer = Answer()
     while contact(player, question, answer):
         parsed = number(answer.value)
         if 0 <= parsed <= len(options):
             choice = parsed
             break
-        question = f"That number is not one of the choices. {text}"
+        question = replace(question, notice="That number is not one of the choices. ")
 
     if choice == 0:
         return 0

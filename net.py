@@ -1,14 +1,27 @@
-"""TCP server/client with the C++-compatible length-prefixed text protocol."""
+"""TCP server/client speaking the v1 UI protocol with legacy text fallback."""
 
 import socket
 import sys
-from typing import List, Optional, Tuple
+from typing import List, Optional, Union
 
-from game import Answer, Exchange, number, play
+from game import Answer, Exchange, play, render_prompt
+from protocol import (
+    HELLO_TIMEOUT,
+    PORT,
+    Answer as WireAnswer,
+    Choice as WireChoice,
+    Finish,
+    Frame,
+    Hello,
+    Message,
+    Prompt as WirePrompt,
+    encode_frame,
+    read_frame,
+    read_optional_hello,
+    valid_answer,
+)
 from rng import Mt19937
-
-PORT = 2048
-MAX_FRAME = 65536
+from ui import ClientUi, TerminalUi
 
 
 class Socket:
@@ -19,48 +32,18 @@ class Socket:
         self.reader = connection.makefile("rb")
 
     def send_frame(self, kind: str, payload: str) -> bool:
-        data = payload.encode("utf-8")
-        if len(data) > MAX_FRAME:
-            return False
-        header = f"{kind}{len(data)}\n".encode("ascii")
         try:
-            self.connection.sendall(header + data)
+            data = encode_frame(kind, payload)
+        except ValueError:
+            return False
+        try:
+            self.connection.sendall(data)
             return True
         except OSError:
             return False
 
-    def receive_frame(self) -> Optional[Tuple[str, str]]:
-        try:
-            line = self.reader.readline()
-        except OSError:
-            return None
-        if not line or not line.endswith(b"\n"):
-            return None
-        header = line[:-1].decode("ascii", errors="replace")
-        if len(header) < 2 or len(header) > 7:
-            return None
-        kind = header[0]
-        size = number(header[1:])
-        if size < 0 or size > MAX_FRAME:
-            return None
-        payload = self._read_exact(size)
-        if payload is None:
-            return None
-        return kind, payload.decode("utf-8", errors="replace")
-
-    def _read_exact(self, size: int) -> Optional[bytes]:
-        chunks = []
-        remaining = size
-        while remaining:
-            try:
-                chunk = self.reader.read(remaining)
-            except OSError:
-                return None
-            if not chunk:
-                return None
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
+    def receive_frame(self) -> Optional[Frame]:
+        return read_frame(self.reader)
 
     def close(self) -> None:
         try:
@@ -73,56 +56,146 @@ class Socket:
             pass
 
 
+def _message_text(payload: str) -> str:
+    """Accept both structured ``M`` payloads and legacy plain text."""
+    if payload.lstrip().startswith("{"):
+        try:
+            return Message.from_json(payload).text
+        except (TypeError, ValueError):
+            pass
+    return payload
+
+
+def _finish_text(payload: str) -> Optional[str]:
+    """Accept both structured ``F`` payloads and the legacy empty payload."""
+    if payload == "":
+        return ""
+    if payload.lstrip().startswith("{"):
+        try:
+            return Finish.from_json(payload).text
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 class ClientExchange:
     """Bridges the game engine to one connected client."""
 
-    def __init__(self, channel: Socket):
-        self.channel = channel
+    def __init__(
+        self, connection: socket.socket, hello_timeout: float = HELLO_TIMEOUT
+    ):
+        self.structured = read_optional_hello(connection, hello_timeout) is not None
+        self.channel = Socket(connection)
+        self.prompt_number = 0
 
-    def send(self, message: str, answer: Optional[Answer]) -> bool:
-        kind = "Q" if answer is not None else "M"
-        if not self.channel.send_frame(kind, message):
-            return False
+    def send(
+        self, message: Union[str, WirePrompt], answer: Optional[Answer]
+    ) -> bool:
         if answer is None:
-            return True
+            return self._notify(str(message))
+        return self._ask(message, answer)
+
+    def finish(self) -> bool:
+        payload = Finish().to_json() if self.structured else ""
+        return self.channel.send_frame("F", payload)
+
+    def _notify(self, message: str) -> bool:
+        payload = Message(text=message).to_json() if self.structured else message
+        return self.channel.send_frame("M", payload)
+
+    def _ask(self, prompt: WirePrompt, answer: Answer) -> bool:
+        if self.structured:
+            return self._ask_structured(prompt, answer)
+        if not self.channel.send_frame("Q", render_prompt(prompt)):
+            return False
         frame = self.channel.receive_frame()
         if frame is not None and frame[0] == "A":
             answer.value = frame[1]
             return True
         return False
 
+    def _ask_structured(self, prompt: WirePrompt, answer: Answer) -> bool:
+        while True:
+            if prompt.notice:
+                self._notify(prompt.notice.strip() + "\n")
+            self.prompt_number += 1
+            prompt_id = f"p{self.prompt_number}"
+            question = WirePrompt(
+                id=prompt_id,
+                title=prompt.title,
+                mode=prompt.mode,
+                choices=[
+                    WireChoice(c.id, c.label, dict(c.attributes))
+                    for c in prompt.choices
+                ],
+                allow_text=prompt.allow_text,
+            )
+            if not self.channel.send_frame("P", question.to_json()):
+                return False
+            frame = self.channel.receive_frame()
+            if frame is None:
+                return False
+            if frame[0] != "A":
+                self._notify("Expected an answer frame.\n")
+                continue
+            try:
+                reply = WireAnswer.from_json(frame[1])
+            except (TypeError, ValueError):
+                self._notify("Invalid answer.\n")
+                continue
+            if reply.id != prompt_id:
+                self._notify("Answer does not match the current prompt.\n")
+                continue
+            if not valid_answer(question, reply.value):
+                self._notify("That answer is not one of the choices.\n")
+                continue
+            answer.value = reply.value
+            return True
 
-def run_client(host: str) -> None:
+
+def run_client(
+    host: str, ui: Optional[ClientUi] = None, structured: bool = True
+) -> None:
+    if ui is None:
+        ui = TerminalUi()
     with socket.create_connection((host, PORT)) as connection:
         channel = Socket(connection)
         try:
+            if structured and not channel.send_frame(
+                "H", Hello(ui="terminal").to_json()
+            ):
+                raise RuntimeError("Unable to send the hello frame.")
             while True:
                 frame = channel.receive_frame()
                 if frame is None:
                     break
-                kind, message = frame
-                if kind == "F" and message == "":
-                    return
-                if kind not in ("Q", "M"):
+                kind, payload = frame
+                if kind == "F":
+                    if _finish_text(payload) is not None:
+                        ui.finished()
+                        return
                     raise RuntimeError("Unexpected server message.")
-                sys.stdout.write(message)
-                sys.stdout.flush()
+                if kind == "M":
+                    ui.show(_message_text(payload))
+                    continue
                 if kind == "Q":
-                    reply = sys.stdin.readline()
-                    if reply == "":
-                        raise RuntimeError("Console input closed.")
-                    if reply.endswith("\n"):
-                        reply = reply[:-1]
-                    if not channel.send_frame("A", reply):
-                        break
+                    reply = ui.ask(payload)
+                    payload = reply
+                elif kind == "P":
+                    prompt = WirePrompt.from_json(payload)
+                    reply = ui.ask(prompt)
+                    payload = WireAnswer(id=prompt.id, value=reply).to_json()
+                else:
+                    raise RuntimeError("Unexpected server message.")
+                if not channel.send_frame("A", payload):
+                    break
         finally:
             channel.close()
     raise RuntimeError("Connection closed before the game ended.")
 
 
 def run_server(humans: int, bots: int) -> None:
-    players: List[Exchange] = []
-    clients: List[Socket] = []
+    exchanges: List[ClientExchange] = []
     listener: Optional[socket.socket] = None
 
     try:
@@ -134,19 +207,18 @@ def run_server(humans: int, bots: int) -> None:
             print(f"Waiting for {humans} players on port {PORT}...", flush=True)
             for index in range(humans):
                 connection, _ = listener.accept()
-                channel = Socket(connection)
-                if channel.send_frame("M", f"Connected as Player {index}.\n"):
+                exchange = ClientExchange(connection)
+                if exchange.send(f"Connected as Player {index}.\n", None):
                     print(f"Player {index} connected.", flush=True)
-                clients.append(channel)
-                players.append(ClientExchange(channel))
+                exchanges.append(exchange)
 
         rng = Mt19937.from_entropy()
-        play(bots, players, sys.stdout, rng)
+        play(bots, list(exchanges), sys.stdout, rng)
 
-        for channel in clients:
-            channel.send_frame("F", "")
+        for exchange in exchanges:
+            exchange.finish()
     finally:
         if listener is not None:
             listener.close()
-        for channel in clients:
-            channel.close()
+        for exchange in exchanges:
+            exchange.channel.close()
